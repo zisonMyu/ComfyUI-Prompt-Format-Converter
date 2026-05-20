@@ -24,6 +24,7 @@
   - 普通画师名
   - `@artist`
   - `artist:artist`
+- 可选使用本地 Danbooru 画师 CSV 做精确画师识别
 - 提供独立的画师名转换节点
 - 在保持当前格式的前提下缩放显式权重
 - 自动转义普通括号，例如 `ask(askzy)` -> `ask\(askzy\)`
@@ -52,6 +53,8 @@
   - `NewBie`
 - `escape_parentheses`
 - `include_comments`
+- `use_exact_artist_detection`
+- `artist_csv_path`
 
 输出：
 
@@ -63,11 +66,29 @@
 
 用于在不改变当前格式的情况下，对显式权重进行统一缩放。
 
-### 3. Artist Tag Formatter
+### 3. Danbooru Artist CSV Manager
+
+用于检查或下载精确画师识别所需的本地 CSV。
+
+默认来源：
+
+```text
+https://huggingface.co/datasets/Laxhar/noob-wiki/resolve/main/danbooru_artist.csv
+```
+
+默认本地路径：
+
+```text
+data/danbooru_artist.csv
+```
+
+CSV 文件体积较大，默认不会提交到 git。用户可以在节点里选择 `download/update` 更新，也可以通过 `artist_csv_path` 指向自己的 CSV 文件。
+
+### 4. Artist Tag Formatter
 
 将原始画师名列表格式化为指定目标格式。
 
-### 4. Artist Name Converter
+### 5. Artist Name Converter
 
 用于独立画师名列表的转换，支持：
 
@@ -76,7 +97,7 @@
 - `artist: - NAI`
 - `NewBie <style>`
 
-### 5. Artist Prefix Converter
+### 6. Artist Prefix Converter
 
 只修改整段 prompt 内的画师前缀，不改动权重语法。
 
@@ -143,7 +164,7 @@ artist:wlop, 1.2::blue hair::, 1girl
 
 ## 说明
 
-- `plain SD` 画师名无法被完全准确地自动识别，因为它和普通 tag 在文本层面没有可靠边界。
+- `plain SD` 画师名可以通过可选的 Danbooru 画师 CSV 做精确识别。没有 CSV 时，它和普通 tag 在文本层面仍然没有可靠边界。
 - `NewBie` 转换使用启发式分类，目标是实用转换，不是严格语义解析。
 - 如果输入文本检测后已经是目标格式，主转换节点会直接返回原文本，以减少不必要的正则处理。
 
@@ -155,6 +176,8 @@ prompt_format_converter/
   nodes.py
   README.md
   README.zh-CN.md
+  data/
+    danbooru_artist.csv  # 可选本地文件，已被 git 忽略
 ```
 
 ## 许可证

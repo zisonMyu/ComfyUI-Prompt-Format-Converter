@@ -21,18 +21,24 @@ Artist prefix rules:
 
 from __future__ import annotations
 
+import csv
 import math
+import os
 import re
+import urllib.request
 import xml.etree.ElementTree as ET
 from html import escape as xml_escape
 from html import unescape as xml_unescape
 
 _NAI3_MULT = 1.05
 _MAX_NAI3_LEVEL = 12
+_NODE_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_ARTIST_CSV_URL = "https://huggingface.co/datasets/Laxhar/noob-wiki/resolve/main/danbooru_artist.csv"
+_DEFAULT_ARTIST_CSV_PATH = os.path.join(_NODE_DIR, "data", "danbooru_artist.csv")
 
 _RE_SD_WEIGHTED = re.compile(r"(?<!\\)\(((?:[^()\n\\]|\\[^\n])*):(\d+(?:\.\d+)?)\)")
 _RE_SD_UNWEIGHTED = re.compile(r"(?<!\\)\(((?:[^()\n\\]|\\[^\n])*)\)(?!\s*:)")
-_RE_NAI4 = re.compile(r"(\d+(?:\.\d+)?)::([^:\n]+)::")
+_RE_NAI4 = re.compile(r"(\d+(?:\.\d+)?)::([^\n]+?)::")
 _RE_AT_PREFIX = re.compile(r"@(?=[A-Za-z0-9_])")
 _RE_ARTIST_PREFIX = re.compile(r"\bartist:")
 _RE_COMMENT = re.compile(r"\s+#.*$")
@@ -51,6 +57,8 @@ _ALL_FORMATS = ["SD", "SD(anima)", "NAI3", "NAI4", "NewBie"]
 _PROMPT_SOURCE_FORMATS = ["Auto-detect", "SD", "SD(anima)", "NAI3", "NAI4"]
 _PROMPT_TARGET_FORMATS = ["SD", "SD(anima)", "NAI3", "NAI4", "NewBie"]
 _SRC_FORMATS = ["Auto-detect"] + _ALL_FORMATS
+
+_ARTIST_CSV_CACHE: dict[str, tuple[float, set[str]]] = {}
 
 _NEWBIE_CHARACTER_FIELDS = ["n", "gender", "appearance", "clothing", "expression", "action", "position"]
 _NEWBIE_GENERAL_FIELDS = [
@@ -143,6 +151,99 @@ def _join_tags(tags: list[str]) -> str:
     return ", ".join(t.strip() for t in tags if t and t.strip())
 
 
+def _strip_weight_for_artist_check(tag: str) -> str:
+    match = _RE_SD_WEIGHTED.fullmatch(tag.strip())
+    if match:
+        return match.group(1).strip()
+    return tag.strip()
+
+
+def _clean_artist_name(value: str) -> str:
+    value = _strip_weight_for_artist_check(value)
+    value = re.sub(r"^(artist:|@)", "", value.strip())
+    value = value.replace("\\(", "(").replace("\\)", ")")
+    return value.strip().strip('"').strip("'")
+
+
+def _artist_lookup_keys(value: str) -> set[str]:
+    cleaned = _clean_artist_name(value).lower()
+    if not cleaned:
+        return set()
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
+    underscore = collapsed.replace(" ", "_")
+    no_paren_gap = underscore.replace("_(", "(")
+    return {
+        collapsed,
+        underscore,
+        no_paren_gap,
+        collapsed.replace(" ", "_").replace("_(", "("),
+    }
+
+
+def _resolve_artist_csv_path(path: str | None) -> str:
+    path = (path or "").strip()
+    if not path:
+        return _DEFAULT_ARTIST_CSV_PATH
+    if not os.path.isabs(path):
+        return os.path.join(_NODE_DIR, path)
+    return path
+
+
+def _row_artist_candidate(row: list[str], header: list[str] | None) -> str:
+    if not row:
+        return ""
+    if header:
+        lowered = [item.strip().lower() for item in header]
+        for name in ("artist", "name", "tag", "tag_name", "tag_string_artist"):
+            if name in lowered:
+                idx = lowered.index(name)
+                if idx < len(row):
+                    return row[idx]
+    return row[0]
+
+
+def _load_artist_tags(csv_path: str | None) -> set[str]:
+    resolved = _resolve_artist_csv_path(csv_path)
+    if not os.path.exists(resolved):
+        return set()
+    mtime = os.path.getmtime(resolved)
+    cached = _ARTIST_CSV_CACHE.get(resolved)
+    if cached and cached[0] == mtime:
+        return cached[1]
+
+    tags: set[str] = set()
+    with open(resolved, "r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle)
+        rows = iter(reader)
+        try:
+            first = next(rows)
+        except StopIteration:
+            _ARTIST_CSV_CACHE[resolved] = (mtime, tags)
+            return tags
+
+        header: list[str] | None = None
+        first_lower = [cell.strip().lower() for cell in first]
+        if any(cell in {"artist", "name", "tag", "tag_name", "tag_string_artist", "count"} for cell in first_lower):
+            header = first
+        else:
+            for key in _artist_lookup_keys(_row_artist_candidate(first, None)):
+                tags.add(key)
+
+        for row in rows:
+            candidate = _row_artist_candidate(row, header)
+            for key in _artist_lookup_keys(candidate):
+                tags.add(key)
+
+    _ARTIST_CSV_CACHE[resolved] = (mtime, tags)
+    return tags
+
+
+def _is_exact_artist_tag(tag: str, artist_tags: set[str]) -> bool:
+    if not artist_tags:
+        return False
+    return any(key in artist_tags for key in _artist_lookup_keys(tag))
+
+
 def _parse_nai3(text: str, pos: int = 0):
     out: list[str] = []
     i = pos
@@ -225,14 +326,36 @@ def _prefix_from_option(fmt: str) -> str:
     return _FORMAT_META.get(fmt, ("SD", ""))[1]
 
 
-def _convert_artist_prefix(text: str, old: str, new: str) -> str:
+def _prefix_plain_artist_tag(tag: str, new: str, artist_tags: set[str]) -> str:
+    stripped = tag.strip()
+    sd_match = _RE_SD_WEIGHTED.fullmatch(stripped)
+    if sd_match and _is_exact_artist_tag(sd_match.group(1), artist_tags):
+        return f"({new}{sd_match.group(1).strip()}:{sd_match.group(2)})"
+
+    nai4_match = _RE_NAI4.fullmatch(stripped)
+    if nai4_match and _is_exact_artist_tag(nai4_match.group(2), artist_tags):
+        return f"{nai4_match.group(1)}::{new}{nai4_match.group(2).strip()}::"
+
+    if _is_exact_artist_tag(stripped, artist_tags):
+        return new + stripped
+    return tag
+
+
+def _convert_plain_artist_prefix_exact(text: str, new: str, artist_tags: set[str]) -> str:
+    if not new or not artist_tags:
+        return text
+    return _join_tags([_prefix_plain_artist_tag(tag, new, artist_tags) for tag in _split_tags(text)])
+
+
+def _convert_artist_prefix(text: str, old: str, new: str, artist_tags: set[str] | None = None) -> str:
     if old == new:
         return text
     if old == "@":
         return _RE_AT_PREFIX.sub(new, text)
     if old == "artist:":
         return _RE_ARTIST_PREFIX.sub(new, text)
-    # Plain SD artist tags are indistinguishable from normal tags; do not guess.
+    if old == "" and new and artist_tags:
+        return _convert_plain_artist_prefix_exact(text, new, artist_tags)
     return text
 
 
@@ -322,7 +445,8 @@ def _matches_hint(lowered: str, hints: tuple[str, ...]) -> bool:
         if lowered == h or lowered.startswith(h + " ") or lowered.endswith(" " + h) or (" " + h + " ") in lowered:
             return True
     return False
-def _classify_tags_for_newbie(tags: list[str]) -> dict[str, list[str]]:
+def _classify_tags_for_newbie(tags: list[str], artist_tags: set[str] | None = None) -> dict[str, list[str]]:
+    artist_tags = artist_tags or set()
     data = {field: [] for field in _NEWBIE_GENERAL_FIELDS + _NEWBIE_CHARACTER_FIELDS}
     for tag in tags:
         bare = tag.strip()
@@ -333,6 +457,8 @@ def _classify_tags_for_newbie(tags: list[str]) -> dict[str, list[str]]:
             data["quality"].append(bare)
         elif lowered.startswith("@") or lowered.startswith("artist:"):
             data["style"].append(re.sub(r"^(artist:|@)", "", bare))
+        elif _is_exact_artist_tag(bare, artist_tags):
+            data["style"].append(bare)
         elif _matches_hint(lowered, _APPEARANCE_HINTS):
             data["appearance"].append(bare)
         elif _matches_hint(lowered, _CLOTHING_HINTS):
@@ -352,9 +478,9 @@ def _classify_tags_for_newbie(tags: list[str]) -> dict[str, list[str]]:
     return data
 
 
-def sd_to_newbie(text: str) -> str:
+def sd_to_newbie(text: str, artist_tags: set[str] | None = None) -> str:
     tags = _text_to_tags(text)
-    data = _classify_tags_for_newbie(tags)
+    data = _classify_tags_for_newbie(tags, artist_tags)
     parts = ["<character_1>"]
     if data["count"]:
         parts.append(f"<gender>{xml_escape(_join_tags(data['count']))}</gender>")
@@ -438,11 +564,16 @@ def newbie_to_sd(text: str, include_comments: bool = False) -> str:
         return "\n".join(lines)
     return _join_tags(_dedupe_tags(flat_tags))
 
-def _format_with_comments(text: str, target_format: str, detected: str) -> str:
+def _format_with_comments(
+    text: str,
+    target_format: str,
+    detected: str,
+    artist_tags: set[str] | None = None,
+) -> str:
     if target_format == "NewBie":
         return text
     tags = _text_to_tags(text)
-    data = _classify_tags_for_newbie(tags)
+    data = _classify_tags_for_newbie(tags, artist_tags)
     sections = []
     if data["quality"]:
         sections.append(("# quality", data["quality"]))
@@ -479,9 +610,12 @@ def convert_prompt(
     target: str,
     escape_parentheses_flag: bool = True,
     include_comments: bool = False,
+    use_exact_artist_detection: bool = False,
+    artist_csv_path: str = "",
 ):
     detected = detect_format(text)
     actual = detected if source == "Auto" else source
+    artist_tags = _load_artist_tags(artist_csv_path) if use_exact_artist_detection else set()
     warnings: list[str] = []
 
     # Fast path: if the input already looks like the requested output format,
@@ -500,7 +634,7 @@ def convert_prompt(
                 if fn:
                     sd_text = fn(sd_text)
             # Keep explicit @ / artist: prefixes until classification so artist tags can become <style>.
-            result = sd_to_newbie(sd_text)
+            result = sd_to_newbie(sd_text, artist_tags)
         if escape_parentheses_flag:
             result = escape_literal_parentheses(result, target)
         return result, actual, "\n".join(w for w in warnings if w)
@@ -515,6 +649,10 @@ def convert_prompt(
 
     tgt_weight, tgt_prefix = _FORMAT_META.get(target, ("SD", ""))
 
+    if src_prefix == "" and tgt_prefix and artist_tags:
+        result = _convert_artist_prefix(result, "", tgt_prefix, artist_tags)
+        src_prefix = tgt_prefix
+
     if target == "NAI3":
         warning = _warning_for_nai3(result, src_weight)
         if warning:
@@ -526,13 +664,13 @@ def convert_prompt(
             result = fn(result)
 
     if src_prefix != tgt_prefix:
-        result = _convert_artist_prefix(result, src_prefix, tgt_prefix)
+        result = _convert_artist_prefix(result, src_prefix, tgt_prefix, artist_tags)
 
     if escape_parentheses_flag:
         result = escape_literal_parentheses(result, target)
 
     if include_comments:
-        result = _format_with_comments(result, target, actual)
+        result = _format_with_comments(result, target, actual, artist_tags)
 
     return result, actual, "\n".join(w for w in warnings if w)
 
@@ -567,6 +705,12 @@ class PromptFormatConverter:
                 "target_format": (_PROMPT_TARGET_FORMATS,),
                 "escape_parentheses": ("BOOLEAN", {"default": True}),
                 "include_comments": ("BOOLEAN", {"default": False}),
+                "use_exact_artist_detection": ("BOOLEAN", {"default": False}),
+                "artist_csv_path": ("STRING", {
+                    "default": _DEFAULT_ARTIST_CSV_PATH,
+                    "multiline": False,
+                    "placeholder": "Path to danbooru_artist.csv",
+                }),
             },
         }
 
@@ -575,7 +719,16 @@ class PromptFormatConverter:
     FUNCTION = "run"
     CATEGORY = "Prompt Tools"
 
-    def run(self, prompt, source_format, target_format, escape_parentheses, include_comments):
+    def run(
+        self,
+        prompt,
+        source_format,
+        target_format,
+        escape_parentheses,
+        include_comments,
+        use_exact_artist_detection,
+        artist_csv_path,
+    ):
         source = "Auto" if source_format == "Auto-detect" else source_format
         result, detected, warnings = convert_prompt(
             prompt,
@@ -583,8 +736,65 @@ class PromptFormatConverter:
             target_format,
             escape_parentheses_flag=escape_parentheses,
             include_comments=include_comments,
+            use_exact_artist_detection=use_exact_artist_detection,
+            artist_csv_path=artist_csv_path,
         )
         return result, detected, warnings
+
+
+class DanbooruArtistCSVManager:
+    """Check or update the local artist CSV used for exact artist detection."""
+
+    _ACTIONS = ["check only", "download/update"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "action": (cls._ACTIONS,),
+                "csv_url": ("STRING", {
+                    "default": _DEFAULT_ARTIST_CSV_URL,
+                    "multiline": False,
+                }),
+                "save_path": ("STRING", {
+                    "default": _DEFAULT_ARTIST_CSV_PATH,
+                    "multiline": False,
+                    "placeholder": "Where danbooru_artist.csv should be stored",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "INT")
+    RETURN_NAMES = ("status", "resolved_path", "artist_count")
+    FUNCTION = "run"
+    CATEGORY = "Prompt Tools/Artist"
+
+    def run(self, action, csv_url, save_path):
+        resolved = _resolve_artist_csv_path(save_path)
+        if action == "download/update":
+            os.makedirs(os.path.dirname(resolved), exist_ok=True)
+            tmp_path = resolved + ".tmp"
+            request = urllib.request.Request(
+                csv_url.strip(),
+                headers={"User-Agent": "ComfyUI-Prompt-Format-Converter/1.0"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    with open(tmp_path, "wb") as handle:
+                        handle.write(response.read())
+                os.replace(tmp_path, resolved)
+                _ARTIST_CSV_CACHE.pop(resolved, None)
+            except Exception as exc:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                return f"download failed: {exc}", resolved, 0
+
+        artist_count = len(_load_artist_tags(resolved))
+        if artist_count:
+            return "artist csv ready", resolved, artist_count
+        if os.path.exists(resolved):
+            return "artist csv found but no names were loaded", resolved, 0
+        return "artist csv not found", resolved, 0
 
 
 class PromptWeightScaler:
@@ -713,6 +923,12 @@ class ArtistPrefixConverter:
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
                 "source_prefix": (cls._SRC_OPTS,),
                 "target_prefix": (cls._TGT_OPTS,),
+                "use_exact_artist_detection": ("BOOLEAN", {"default": False}),
+                "artist_csv_path": ("STRING", {
+                    "default": _DEFAULT_ARTIST_CSV_PATH,
+                    "multiline": False,
+                    "placeholder": "Path to danbooru_artist.csv",
+                }),
             }
         }
 
@@ -721,9 +937,10 @@ class ArtistPrefixConverter:
     FUNCTION = "run"
     CATEGORY = "Prompt Tools"
 
-    def run(self, prompt, source_prefix, target_prefix):
+    def run(self, prompt, source_prefix, target_prefix, use_exact_artist_detection, artist_csv_path):
         src = self._OPT_TO_PREFIX.get(source_prefix)
         tgt = self._OPT_TO_PREFIX.get(target_prefix, "")
+        artist_tags = _load_artist_tags(artist_csv_path) if use_exact_artist_detection else set()
         if src is None:
             if _RE_ARTIST_PREFIX.search(prompt):
                 src = "artist:"
@@ -736,11 +953,12 @@ class ArtistPrefixConverter:
                 detected = "none - plain SD"
         else:
             detected = source_prefix
-        return _convert_artist_prefix(prompt, src, tgt), detected
+        return _convert_artist_prefix(prompt, src, tgt, artist_tags), detected
 
 
 NODE_CLASS_MAPPINGS = {
     "PromptFormatConverter": PromptFormatConverter,
+    "DanbooruArtistCSVManager": DanbooruArtistCSVManager,
     "PromptWeightScaler": PromptWeightScaler,
     "ArtistTagFormatter": ArtistTagFormatter,
     "ArtistNameConverter": ArtistNameConverter,
@@ -749,6 +967,7 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "PromptFormatConverter": "Prompt Format Converter (SD/NAI/NewBie)",
+    "DanbooruArtistCSVManager": "Danbooru Artist CSV Manager",
     "PromptWeightScaler": "Prompt Weight Scaler",
     "ArtistTagFormatter": "Artist Tag Formatter",
     "ArtistNameConverter": "Artist Name Converter",

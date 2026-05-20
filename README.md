@@ -24,6 +24,7 @@ The nodes are dependency-free and run in a standard ComfyUI install.
   - plain artist tags
   - `@artist`
   - `artist:artist`
+- Optional exact artist recognition with a local Danbooru artist CSV
 - Convert standalone artist name lists with a dedicated node
 - Scale explicit weights without changing the selected prompt format
 - Escape literal parentheses such as `ask(askzy)` to `ask\(askzy\)`
@@ -52,6 +53,8 @@ Inputs:
   - `NewBie`
 - `escape_parentheses`
 - `include_comments`
+- `use_exact_artist_detection`
+- `artist_csv_path`
 
 Outputs:
 
@@ -63,11 +66,29 @@ Outputs:
 
 Scales explicit weights while preserving the current format.
 
-### 3. Artist Tag Formatter
+### 3. Danbooru Artist CSV Manager
+
+Checks or downloads the local artist CSV used by exact artist detection.
+
+Default source:
+
+```text
+https://huggingface.co/datasets/Laxhar/noob-wiki/resolve/main/danbooru_artist.csv
+```
+
+Default local path:
+
+```text
+data/danbooru_artist.csv
+```
+
+The CSV file is intentionally ignored by git because it is large. Users can update it from the node by choosing `download/update`, or they can set `artist_csv_path` to their own CSV file.
+
+### 4. Artist Tag Formatter
 
 Formats a raw list of artist names for a target format.
 
-### 4. Artist Name Converter
+### 5. Artist Name Converter
 
 Converts standalone artist name lists between:
 
@@ -76,7 +97,7 @@ Converts standalone artist name lists between:
 - `artist: - NAI`
 - `NewBie <style>`
 
-### 5. Artist Prefix Converter
+### 6. Artist Prefix Converter
 
 Converts explicit artist prefixes inside a full prompt without changing weight syntax.
 
@@ -143,7 +164,7 @@ Output:
 
 ## Notes
 
-- `plain SD` artist tags cannot be auto-detected with perfect accuracy, because plain artist names are indistinguishable from ordinary tags.
+- `plain SD` artist tags can be detected with the optional Danbooru artist CSV. Without that CSV, plain artist names are still indistinguishable from ordinary tags.
 - `NewBie` classification uses heuristic tag grouping. It is designed for practical conversion, not perfect semantic parsing.
 - If a prompt already looks like the target format, the main converter returns it directly for performance.
 
@@ -155,6 +176,8 @@ prompt_format_converter/
   nodes.py
   README.md
   README.zh-CN.md
+  data/
+    danbooru_artist.csv  # optional local file, ignored by git
 ```
 
 ## License
