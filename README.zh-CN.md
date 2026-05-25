@@ -25,6 +25,7 @@
   - `@artist`
   - `artist:artist`
 - 可选使用本地 Danbooru 画师 CSV 做精确画师识别
+- 支持通过 OpenAI 兼容接口进行 AI 提示词生成/分类（OpenAI、OpenRouter）
 - 提供独立的画师名转换节点
 - 在保持当前格式的前提下缩放显式权重
 - 自动转义普通括号，例如 `ask(askzy)` -> `ask\(askzy\)`
@@ -84,11 +85,37 @@ data/danbooru_artist.csv
 
 CSV 文件体积较大，默认不会提交到 git。用户可以在节点里选择 `download/update` 更新，也可以通过 `artist_csv_path` 指向自己的 CSV 文件。
 
-### 4. Artist Tag Formatter
+### 4. AI Danbooru Prompt Generator (OpenAI/OpenRouter)
+
+通过标准 OpenAI 兼容 `chat/completions` 接口，根据以下输入生成 Danbooru 顺序提示词：
+
+- 用户需求描述
+- 原始提示词（可选）
+- 目标格式（`SD` / `NAI3` / `NAI4`）
+- 自定义 tag 顺序模板
+
+Provider 选项：
+
+- `openai`
+- `openrouter`
+
+鉴权方式：
+
+- 节点输入 `api_key`
+- 或环境变量：
+  - `OPENAI_API_KEY`
+  - `OPENROUTER_API_KEY`
+
+高级选项：
+
+- `custom_base_url`：自定义 OpenAI 兼容网关
+- `tag_order_template` 与 `general_tag_order`：自定义排序逻辑
+
+### 5. Artist Tag Formatter
 
 将原始画师名列表格式化为指定目标格式。
 
-### 5. Artist Name Converter
+### 6. Artist Name Converter
 
 用于独立画师名列表的转换，支持：
 
@@ -97,7 +124,7 @@ CSV 文件体积较大，默认不会提交到 git。用户可以在节点里选
 - `artist: - NAI`
 - `NewBie <style>`
 
-### 6. Artist Prefix Converter
+### 7. Artist Prefix Converter
 
 只修改整段 prompt 内的画师前缀，不改动权重语法。
 
@@ -182,4 +209,4 @@ prompt_format_converter/
 
 ## 许可证
 
-当前还没有附带 `LICENSE` 文件。正式发布到 GitHub 前，建议补一个明确许可证，避免后续使用边界不清。
+MIT License，见 [LICENSE](LICENSE)。

@@ -22,6 +22,7 @@ Artist prefix rules:
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 import re
@@ -35,6 +36,15 @@ _MAX_NAI3_LEVEL = 12
 _NODE_DIR = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_ARTIST_CSV_URL = "https://huggingface.co/datasets/Laxhar/noob-wiki/resolve/main/danbooru_artist.csv"
 _DEFAULT_ARTIST_CSV_PATH = os.path.join(_NODE_DIR, "data", "danbooru_artist.csv")
+_DEFAULT_TAG_ORDER_TEMPLATE = (
+    "[quality/meta/year/safety tags] [1girl/1boy/1other etc] "
+    "[character] [series] [artist] [general tags]"
+)
+_DEFAULT_GENERAL_TAG_ORDER = (
+    "hair color, eye color, hairstyle, topwear, bottomwear, socks/shoes, accessories, "
+    "expression, action/pose, shared multi-character action, background, lighting, view angle, composition, "
+    "atmosphere/effects"
+)
 
 _RE_SD_WEIGHTED = re.compile(r"(?<!\\)\(((?:[^()\n\\]|\\[^\n])*):(\d+(?:\.\d+)?)\)")
 _RE_SD_UNWEIGHTED = re.compile(r"(?<!\\)\(((?:[^()\n\\]|\\[^\n])*)\)(?!\s*:)")
@@ -242,6 +252,143 @@ def _is_exact_artist_tag(tag: str, artist_tags: set[str]) -> bool:
     if not artist_tags:
         return False
     return any(key in artist_tags for key in _artist_lookup_keys(tag))
+
+
+def _resolve_api_config(provider: str, custom_base_url: str, api_key: str) -> tuple[str, str, dict[str, str]]:
+    p = provider.strip().lower()
+    key = api_key.strip()
+    if p == "openrouter":
+        base = custom_base_url.strip() or "https://openrouter.ai/api/v1"
+        if not key:
+            key = os.getenv("OPENROUTER_API_KEY", "")
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/zisonMyu/ComfyUI-Prompt-Format-Converter",
+            "X-Title": "ComfyUI Prompt Format Converter",
+        }
+        return base.rstrip("/"), key, headers
+
+    base = custom_base_url.strip() or "https://api.openai.com/v1"
+    if not key:
+        key = os.getenv("OPENAI_API_KEY", "")
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    return base.rstrip("/"), key, headers
+
+
+def _extract_text_from_chat_response(payload: dict) -> str:
+    choices = payload.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                chunks.append(str(item.get("text", "")))
+        return "".join(chunks).strip()
+    return ""
+
+
+def _call_openai_compatible_chat(
+    provider: str,
+    custom_base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float,
+    max_tokens: int,
+) -> tuple[str, str]:
+    base_url, key, headers = _resolve_api_config(provider, custom_base_url, api_key)
+    if not key:
+        env_hint = "OPENROUTER_API_KEY" if provider == "openrouter" else "OPENAI_API_KEY"
+        return "", f"missing api key (set node input or env {env_hint})"
+
+    endpoint = f"{base_url}/chat/completions"
+    body = {
+        "model": model.strip(),
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+        text = _extract_text_from_chat_response(payload)
+        if text:
+            return text, ""
+        return "", "empty content returned by model"
+    except Exception as exc:
+        return "", f"api request failed: {exc}"
+
+
+def _build_danbooru_prompt_system_rule(
+    target_format: str,
+    tag_order_template: str,
+    general_tag_order: str,
+) -> str:
+    return f"""
+You are a Danbooru prompt structuring engine.
+Output language rule: Chinese explanation + English tags.
+
+Strict rules:
+1) Always output a single fenced code block.
+2) Use English comma-separated tags.
+3) Keep category comments with # markers.
+4) Escape non-weight literal parentheses as \\( and \\).
+5) Keep tag order strictly:
+   0. Quality tags: masterpiece, best quality, high resolution, etc.
+      - Only include quality tags if they already exist in the user's original prompt or request.
+   1. Artist style:
+      - SD format: @artist
+      - NAI formats: artist:artist
+      - If uncertain, omit artist.
+   2. Count tags: 1girl/1boy/2girls/multiple boys etc.
+   3. Character name (omit if uncertain)
+   4. Series/work name (omit if uncertain)
+   5. Character description order:
+      - hair color, eye color, hairstyle
+      - clothing: top -> bottom -> shoes/socks -> accessories
+      - expression
+      - action/pose
+      - shared multi-character action at the last character block
+   6. Scene & composition:
+      - background
+      - lighting
+      - view angle
+      - composition
+   7. Other tags: atmosphere/effects
+   8. Natural prompt:
+      - short sentence fragments separated by commas
+      - each sentence starts with uppercase and ends with "."
+      - use key Danbooru tags inside the natural prompt
+6) Multi-character format:
+   - use Character1:, Character2:, Character3:...
+   - quality tags and artist tags only before Character1
+   - shared scene/lighting/view/composition after all characters, before natural prompt
+7) Custom order template that must be respected:
+   {tag_order_template}
+8) General tags detailed order preference:
+   {general_tag_order}
+9) Target output format preference:
+   {target_format}
+   - SD means artist prefix @artist
+   - NAI3/NAI4 means artist:artist
+10) If a tag is uncertain as a standard tag, keep it as descriptive English phrase and append [non-standard tag].
+""".strip()
 
 
 def _parse_nai3(text: str, pos: int = 0):
@@ -956,9 +1103,113 @@ class ArtistPrefixConverter:
         return _convert_artist_prefix(prompt, src, tgt, artist_tags), detected
 
 
+class AIDanbooruPromptGenerator:
+    """Use OpenAI-compatible APIs to generate Danbooru-ordered prompts."""
+
+    _PROVIDERS = ["openai", "openrouter"]
+    _TARGETS = ["SD", "NAI3", "NAI4"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "provider": (cls._PROVIDERS,),
+                "model": ("STRING", {
+                    "default": "gpt-4.1-mini",
+                    "multiline": False,
+                    "placeholder": "e.g. gpt-4.1-mini / openrouter model id",
+                }),
+                "user_requirement": ("STRING", {
+                    "multiline": True,
+                    "default": "",
+                    "placeholder": "Describe what you want to generate.",
+                }),
+                "source_prompt": ("STRING", {
+                    "multiline": True,
+                    "default": "",
+                    "placeholder": "Original prompt text (optional but recommended).",
+                }),
+                "target_format": (cls._TARGETS,),
+                "tag_order_template": ("STRING", {
+                    "multiline": False,
+                    "default": _DEFAULT_TAG_ORDER_TEMPLATE,
+                }),
+                "general_tag_order": ("STRING", {
+                    "multiline": False,
+                    "default": _DEFAULT_GENERAL_TAG_ORDER,
+                }),
+                "temperature": ("FLOAT", {"default": 0.2, "min": 0.0, "max": 1.2, "step": 0.05}),
+                "max_tokens": ("INT", {"default": 1400, "min": 200, "max": 4000, "step": 50}),
+                "api_key": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "Optional. If empty, use OPENAI_API_KEY / OPENROUTER_API_KEY",
+                }),
+                "custom_base_url": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "Optional. Custom OpenAI-compatible base URL",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("generated_prompt", "status")
+    FUNCTION = "run"
+    CATEGORY = "Prompt Tools/AI"
+
+    def run(
+        self,
+        provider,
+        model,
+        user_requirement,
+        source_prompt,
+        target_format,
+        tag_order_template,
+        general_tag_order,
+        temperature,
+        max_tokens,
+        api_key,
+        custom_base_url,
+    ):
+        requirement = (user_requirement or "").strip()
+        original = (source_prompt or "").strip()
+        if not requirement and not original:
+            return "", "missing input: provide user_requirement or source_prompt"
+        if not model.strip():
+            return "", "missing model name"
+
+        system_prompt = _build_danbooru_prompt_system_rule(
+            target_format=target_format,
+            tag_order_template=(tag_order_template or _DEFAULT_TAG_ORDER_TEMPLATE).strip(),
+            general_tag_order=(general_tag_order or _DEFAULT_GENERAL_TAG_ORDER).strip(),
+        )
+        user_prompt = (
+            f"Target format: {target_format}\n"
+            f"User requirement:\n{requirement or '[empty]'}\n\n"
+            f"Original prompt:\n{original or '[empty]'}\n\n"
+            "Generate the final prompt exactly following all rules."
+        )
+
+        text, err = _call_openai_compatible_chat(
+            provider=provider,
+            custom_base_url=custom_base_url,
+            api_key=api_key,
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if err:
+            return "", err
+        return text, "ok"
+
+
 NODE_CLASS_MAPPINGS = {
     "PromptFormatConverter": PromptFormatConverter,
     "DanbooruArtistCSVManager": DanbooruArtistCSVManager,
+    "AIDanbooruPromptGenerator": AIDanbooruPromptGenerator,
     "PromptWeightScaler": PromptWeightScaler,
     "ArtistTagFormatter": ArtistTagFormatter,
     "ArtistNameConverter": ArtistNameConverter,
@@ -968,6 +1219,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "PromptFormatConverter": "Prompt Format Converter (SD/NAI/NewBie)",
     "DanbooruArtistCSVManager": "Danbooru Artist CSV Manager",
+    "AIDanbooruPromptGenerator": "AI Danbooru Prompt Generator (OpenAI/OpenRouter)",
     "PromptWeightScaler": "Prompt Weight Scaler",
     "ArtistTagFormatter": "Artist Tag Formatter",
     "ArtistNameConverter": "Artist Name Converter",

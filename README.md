@@ -25,6 +25,7 @@ The nodes are dependency-free and run in a standard ComfyUI install.
   - `@artist`
   - `artist:artist`
 - Optional exact artist recognition with a local Danbooru artist CSV
+- AI Danbooru prompt generation/classification via OpenAI-compatible APIs
 - Convert standalone artist name lists with a dedicated node
 - Scale explicit weights without changing the selected prompt format
 - Escape literal parentheses such as `ask(askzy)` to `ask\(askzy\)`
@@ -84,11 +85,37 @@ data/danbooru_artist.csv
 
 The CSV file is intentionally ignored by git because it is large. Users can update it from the node by choosing `download/update`, or they can set `artist_csv_path` to their own CSV file.
 
-### 4. Artist Tag Formatter
+### 4. AI Danbooru Prompt Generator (OpenAI/OpenRouter)
+
+Uses standard OpenAI-compatible `chat/completions` APIs to generate a Danbooru-ordered prompt from:
+
+- user requirement
+- original prompt (optional)
+- target format (`SD` / `NAI3` / `NAI4`)
+- custom tag order template
+
+Provider options:
+
+- `openai`
+- `openrouter`
+
+Auth options:
+
+- node input `api_key`
+- env vars:
+  - `OPENAI_API_KEY`
+  - `OPENROUTER_API_KEY`
+
+Advanced options:
+
+- `custom_base_url` for custom OpenAI-compatible gateways
+- `tag_order_template` and `general_tag_order` for custom ordering behavior
+
+### 5. Artist Tag Formatter
 
 Formats a raw list of artist names for a target format.
 
-### 5. Artist Name Converter
+### 6. Artist Name Converter
 
 Converts standalone artist name lists between:
 
@@ -97,7 +124,7 @@ Converts standalone artist name lists between:
 - `artist: - NAI`
 - `NewBie <style>`
 
-### 6. Artist Prefix Converter
+### 7. Artist Prefix Converter
 
 Converts explicit artist prefixes inside a full prompt without changing weight syntax.
 
@@ -182,4 +209,4 @@ prompt_format_converter/
 
 ## License
 
-No license file is included yet. Add one before publishing if you want other users to reuse the code under explicit terms.
+MIT License. See [LICENSE](LICENSE).
